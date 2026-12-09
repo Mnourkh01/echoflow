@@ -36,6 +36,7 @@ const settings: Settings = {
   output_mode: "translate",
   translate_target: "English",
   translate_from: null,
+  translate_style: "plain",
   restore_diacritics: true,
   voice_commands: false,
   mix_arabic: false,
@@ -67,6 +68,7 @@ mockIPC(
           custom_vocab: settings.custom_vocab,
           translate_from: settings.translate_from,
           translate_target: settings.translate_target,
+          translate_style: settings.translate_style,
           retention_days: settings.retention_days,
         }));
         return true;

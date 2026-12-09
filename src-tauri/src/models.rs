@@ -73,6 +73,7 @@ pub struct Settings {
     /// Language code Translate listens for ("ar", "auto", "fr"...). None means not
     /// chosen yet: Arabic when translating into English, otherwise auto-detect.
     pub translate_from: Option<String>,
+    pub translate_style: String, // Translate wording: "plain" | "engineer" (senior engineer voice; English target only)
     pub restore_diacritics: bool, // put accents back on English loanwords (café, résumé)
     pub voice_commands: bool,  // raw mode: spoken "new line"/"period"/... become real punctuation
     pub mix_arabic: bool,      // English lock + AI step: mixed-script Whisper prompt so spoken Arabic reaches the AI
@@ -119,6 +120,7 @@ impl Default for Settings {
             output_mode: "raw".to_string(),
             translate_target: "English".to_string(),
             translate_from: None,
+            translate_style: "plain".to_string(),
             restore_diacritics: true,
             voice_commands: false,
             mix_arabic: false,

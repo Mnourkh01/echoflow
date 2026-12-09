@@ -48,6 +48,10 @@ const STRINGS = {
     en: "Speak Arabic or English (any dialect, mixed words are fine) and get clean, natural English. Uses the local CLI.",
     ar: "تكلم بالعربي أو الإنجليزي (بأي لهجة، والكلمات المخلوطة لا مشكلة فيها) واحصل على إنجليزية واضحة وطبيعية. يستخدم الـCLI المحلي.",
   },
+  mode_translate_engineer_desc: {
+    en: "Speak Arabic or English (any dialect, mixed words are fine) and get the clear English message a senior engineer would type, with the right technical terms. No code, nothing added. Uses the local CLI.",
+    ar: "تكلم بالعربي أو الإنجليزي (بأي لهجة، والكلمات المخلوطة لا مشكلة فيها) واحصل على رسالة إنجليزية واضحة كما يكتبها مهندس خبير، مع المصطلحات التقنية الصحيحة. بدون كود وبدون إضافات. يستخدم الـCLI المحلي.",
+  },
   mode_polish_desc: {
     en: "Fixes grammar and wording so your speech reads like clean, natural writing, in the language you spoke. Uses the local CLI.",
     ar: "يصحح القواعد والصياغة ليصبح كلامك نصاً واضحاً وطبيعياً، بنفس اللغة التي تحدثت بها. يستخدم الـCLI المحلي.",
@@ -126,6 +130,11 @@ const STRINGS = {
   },
   translate_to: { en: "Translate into", ar: "الترجمة إلى" },
   translate_from: { en: "Translate from", ar: "الترجمة من" },
+  translate_engineer: { en: "Write like a senior engineer", ar: "اكتب بأسلوب مهندس خبير" },
+  translate_engineer_desc: {
+    en: "For dev talk: your words come out as the clear English message a senior engineer would type, with the right technical terms and your names kept. Nothing is added, and it never writes code.",
+    ar: "لكلام البرمجة: يخرج كلامك رسالة إنجليزية واضحة كما يكتبها مهندس خبير، مع المصطلحات التقنية الصحيحة والأسماء كما هي. لا يضيف أي شيء ولا يكتب أي كود.",
+  },
   translate_from_hint: {
     en: "Auto detect works out which language you spoke. Pick one language and EchoFlow listens only for it, and types nothing when you speak another.",
     ar: "«كشف تلقائي» يعرف اللغة التي تكلمت بها. إذا اخترت لغة واحدة، يستمع EchoFlow لها فقط ولا يكتب شيئاً إذا تكلمت بلغة أخرى.",

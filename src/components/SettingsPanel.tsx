@@ -58,6 +58,9 @@ const TARGET_CODE: Record<string, string> = {
 
 // Mirrors Rust `effective_translate_from`: unset means auto-detect.
 const translateFrom = (s: Settings) => s.translate_from ?? "auto";
+// Mirrors Rust `translates_as_engineer`: the style applies only into English.
+const translatesAsEngineer = (s: Settings) =>
+  s.translate_style === "engineer" && TARGET_CODE[s.translate_target] === "en";
 
 // API engine model picker, per provider. First entry is the default — the fast,
 // cheap model, which is the right pick for the light text cleanup the enhance
@@ -484,7 +487,9 @@ export default function SettingsPanel({ open, onClose, onSaved, onDataCleared }:
                 settings.output_mode === "raw"
                   ? "mode_raw_desc"
                   : settings.output_mode === "translate"
-                    ? "mode_translate_desc"
+                    ? translatesAsEngineer(settings)
+                      ? "mode_translate_engineer_desc"
+                      : "mode_translate_desc"
                     : settings.output_mode === "polish"
                       ? "mode_polish_desc"
                       : "mode_prompt_desc"
@@ -527,6 +532,14 @@ export default function SettingsPanel({ open, onClose, onSaved, onDataCleared }:
                   ))}
                 </select>
               </Field>
+              {TARGET_CODE[settings.translate_target] === "en" && (
+                <Toggle
+                  label={t("translate_engineer")}
+                  desc={t("translate_engineer_desc")}
+                  checked={settings.translate_style === "engineer"}
+                  onChange={(v) => patch({ translate_style: v ? "engineer" : "plain" })}
+                />
+              )}
             </>
           )}
 

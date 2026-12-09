@@ -135,6 +135,15 @@ and already installed on this machine.
   codecs -> Codex...) and a rule that names are never replaced by a generic word.
   `check_reply` also rejects a short take's reply that keeps under 20% of the
   said content words (an answer such as "Paris.").
+- Translate's senior engineer style (`translate_style` "engineer", English
+  target only, off by default) is the way to speak Arabic and get Vibe engineer
+  English: Vibe engineer decodes with the recognition language, so his Arabic
+  under an English lock is garbled before the AI sees it, while Translate
+  auto-detects. It reuses the Vibe engineer body (`enhance::vibe_system`) with
+  its own language rule and Arabic examples (`translate_engineer_system`), so an
+  edit to that body changes both: re-run `live_enhance_cases` for Vibe engineer
+  and with `ECHOFLOW_LIVE_MODE=translate ECHOFLOW_LIVE_STYLE=engineer`, on
+  Sonnet and Haiku. Its look-alike rule keeps الكود, كلاود and جيت as words.
 - CLI models and effort levels are never hard-coded: `cli_models::list` reads the
   aliases and levels from `claude --help` and resolves each alias to its model id
   from a throwaway session's `init` event (killed before the reply), cached in

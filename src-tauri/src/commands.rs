@@ -234,6 +234,25 @@ fn decode_language(output_mode: &str, language_mode: &str, translate_from: &str)
     }
 }
 
+/// Translate in the senior engineer voice: only into English, the one target
+/// its examples and live checks cover; any other target keeps plain Translate.
+fn translates_as_engineer(s: &Settings) -> bool {
+    s.output_mode == "translate" && s.translate_style == "engineer" && strict_lang_code(&s.translate_target) == Some("en")
+}
+
+/// The Translate entry in the tray and pill menus. Picking it switches the
+/// target to English (`apply_output_mode` in lib.rs), so from another mode it
+/// names the style whenever the style is on; while Translate is active it says
+/// what the current target really does.
+pub(crate) fn translate_menu_label(s: &Settings) -> &'static str {
+    let engineer = if s.output_mode == "translate" { translates_as_engineer(s) } else { s.translate_style == "engineer" };
+    if engineer {
+        "Translate to English (senior engineer)"
+    } else {
+        "Translate to English"
+    }
+}
+
 /// Whether a Translate take is refused: a picked source that language ID can
 /// judge (one of `AUTO_LANGS`, so never "auto") heard another language.
 fn wrong_translate_language(listening_for: &str, heard: &str) -> bool {
@@ -654,6 +673,7 @@ struct EnhanceCfg {
     from: String,
     lock: enhance::Lock,
     vocab: String,
+    engineer: bool,
 }
 
 impl EnhanceCfg {
@@ -664,6 +684,7 @@ impl EnhanceCfg {
             from: effective_translate_from(s),
             lock: enhance::Lock::from_language_mode(&s.language_mode),
             vocab: s.custom_vocab.clone(),
+            engineer: translates_as_engineer(s),
         }
     }
 
@@ -671,6 +692,7 @@ impl EnhanceCfg {
     /// for raw text.
     fn system_prompt(&self) -> Option<String> {
         let mut system = match self.mode.as_str() {
+            "translate" if self.engineer => enhance::translate_engineer_system(lang_name(&self.from)),
             "translate" => enhance::translate_system_from(lang_name(&self.from), &self.target),
             "polish" => enhance::polish_system(self.lock),
             "prompt" => enhance::prompt_system(self.lock),
@@ -1080,6 +1102,9 @@ pub fn end_recording(state: &AppState, inject: bool) -> Result<Option<RecordingR
     // Translate also runs on speech already in the target language: its prompt
     // cleans that up, so English said on Translate still comes out clean English.
     let cli_system = cfg.system_prompt();
+    if cfg.engineer {
+        log::info!("enhance: translate in the senior engineer style");
+    }
     // A reply for an English target that is still mostly Arabic is never typed.
     let expects_english = match output_mode.as_str() {
         "translate" => strict_lang_code(&translate_target) == Some("en"),
@@ -1767,7 +1792,10 @@ pub fn relaunch_as_admin(app: AppHandle) -> R<()> {
 pub fn show_pill_menu(app: AppHandle) -> R<()> {
     use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 
-    let mode = app.state::<AppState>().settings.read().output_mode.clone();
+    let (mode, translate_label) = {
+        let s = app.state::<AppState>().settings.read().clone();
+        (s.output_mode.clone(), translate_menu_label(&s))
+    };
     let check = |id: &str, label: &str, on: bool| {
         CheckMenuItem::with_id(&app, id, label, true, on, None::<&str>).map_err(|e| e.to_string())
     };
@@ -1775,7 +1803,7 @@ pub fn show_pill_menu(app: AppHandle) -> R<()> {
     let raw = check("pill_mode_raw", "Raw text", mode == "raw")?;
     let polish = check("pill_mode_polish", "Clean writing", mode == "polish")?;
     let prompt = check("pill_mode_prompt", "Vibe engineer", mode == "prompt")?;
-    let translate = check("pill_mode_translate", "Translate to English", mode == "translate")?;
+    let translate = check("pill_mode_translate", translate_label, mode == "translate")?;
 
     let sep1 = PredefinedMenuItem::separator(&app).map_err(|e| e.to_string())?;
     let sep2 = PredefinedMenuItem::separator(&app).map_err(|e| e.to_string())?;
@@ -2174,7 +2202,8 @@ mod tests {
     /// Replays real takes through the Translate language decision that
     /// `end_recording` makes: language ID, the Arabic-source refusal, the auto
     /// decode and the loop cut. With ECHOFLOW_LIVE_CLI=1 the auto transcript also
-    /// goes through the real Translate prompt on the CLI (one AI call per clip).
+    /// goes through the real Translate prompt on the CLI (one AI call per clip);
+    /// ECHOFLOW_LIVE_STYLE, ECHOFLOW_LIVE_VOCAB and ECHOFLOW_CLI_MODEL pick that prompt.
     /// Takes 16 kHz mono WAVs (EchoFlow's own history files). Run by hand:
     /// `cargo test --release --features gpu-vulkan --lib replay_translate_decision -- --ignored --nocapture`
     #[test]
@@ -2183,9 +2212,15 @@ mod tests {
         let model = std::path::PathBuf::from(std::env::var("ECHOFLOW_MODEL").expect("ECHOFLOW_MODEL"));
         let files = std::env::var("ECHOFLOW_REPLAY_FILES").expect("ECHOFLOW_REPLAY_FILES");
         let live = std::env::var("ECHOFLOW_LIVE_CLI").is_ok_and(|v| v == "1");
+        let env = |k: &str, default: &str| std::env::var(k).unwrap_or_else(|_| default.into());
+        let cli_model = env("ECHOFLOW_CLI_MODEL", "sonnet");
         let engine = crate::whisper::WhisperEngine::load(&model, "replay").expect("load model");
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let system = cfg("translate", "en", "English", None, "").system_prompt().unwrap();
+        let settings = Settings {
+            custom_vocab: env("ECHOFLOW_LIVE_VOCAB", ""),
+            ..styled("translate", &env("ECHOFLOW_LIVE_STYLE", "plain"), "English")
+        };
+        let system = EnhanceCfg::from_settings(&settings).system_prompt().unwrap();
         for f in files.split(';').filter(|s| !s.trim().is_empty()) {
             let audio: Vec<f32> = hound::WavReader::open(f)
                 .expect("open wav")
@@ -2204,7 +2239,7 @@ mod tests {
                 t.full_text
             );
             if live {
-                let reply = enhance::spawn_cli("claude", "sonnet", "low", &system)
+                let reply = enhance::spawn_cli("claude", &cli_model, "low", &system)
                     .and_then(|s| s.run(&enhance::wrap_transcript(&t.full_text), &|| false))
                     .map(|r| enhance::unwrap_transcript(&r));
                 eprintln!("  AI -> {reply:?}");
@@ -2240,6 +2275,71 @@ mod tests {
         .unwrap();
         assert_eq!(s.translate_from, None);
         assert_eq!(effective_translate_from(&s), "auto");
+        assert_eq!(s.translate_style, "plain", "rows saved before the style existed stay plain");
+    }
+
+    fn styled(mode: &str, style: &str, target: &str) -> Settings {
+        Settings {
+            output_mode: mode.into(),
+            translate_style: style.into(),
+            translate_target: target.into(),
+            custom_vocab: "karmetta, qrindo".into(),
+            ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn the_engineer_style_comes_through_the_saved_settings_json() {
+        // The exact keys the settings panel sends to update_settings.
+        let s: Settings = serde_json::from_str(
+            r#"{"output_mode":"translate","translate_target":"English","translate_style":"engineer"}"#,
+        )
+        .unwrap();
+        let p = EnhanceCfg::from_settings(&s).system_prompt().unwrap();
+        assert!(p.contains("senior engineer") && p.contains("ONLY IN ENGLISH"), "{p}");
+        assert!(p.contains("كلود كود is Claude Code"));
+        assert!(p.ends_with("Never a reply, never an answer, never new content."), "the output rule stays last");
+        let back = serde_json::to_value(&s).unwrap();
+        assert_eq!(back["translate_style"], "engineer", "the frontend reads the same key back");
+    }
+
+    #[test]
+    fn the_engineer_style_changes_only_translate_into_english() {
+        let p = |s: Settings| EnhanceCfg::from_settings(&s).system_prompt();
+        let plain = p(styled("translate", "plain", "English")).unwrap();
+        let engineer = p(styled("translate", "engineer", "English")).unwrap();
+        assert_ne!(plain, engineer);
+        assert!(engineer.contains("Names are sacred") && !plain.contains("Names are sacred"));
+        assert!(engineer.contains("karmetta, qrindo"), "his vocabulary still rides along");
+        assert_eq!(engineer, p(styled("translate", "engineer", "English")).unwrap(), "same at record start and end");
+        for target in ["French", "Arabic", "Klingon"] {
+            assert_eq!(
+                p(styled("translate", "engineer", target)),
+                p(styled("translate", "plain", target)),
+                "{target}: the style is English-only"
+            );
+        }
+        for mode in ["raw", "polish", "prompt"] {
+            assert_eq!(p(styled(mode, "engineer", "English")), p(styled(mode, "plain", "English")), "{mode}");
+        }
+        let unknown = p(styled("translate", "shakespeare", "English")).unwrap();
+        assert_eq!(unknown, plain, "an unknown style is plain");
+    }
+
+    #[test]
+    fn the_menus_name_the_engineer_style() {
+        assert_eq!(translate_menu_label(&styled("translate", "engineer", "English")), "Translate to English (senior engineer)");
+        assert_eq!(translate_menu_label(&styled("translate", "plain", "English")), "Translate to English");
+        assert_eq!(
+            translate_menu_label(&styled("polish", "engineer", "French")),
+            "Translate to English (senior engineer)",
+            "picking the entry switches to English, where the style applies"
+        );
+        assert_eq!(
+            translate_menu_label(&styled("translate", "engineer", "French")),
+            "Translate to English",
+            "active Translate into French runs plain"
+        );
     }
 
     /// Writes the exact shipped prompts to ECHOFLOW_PROMPT_DIR so live checks
@@ -2263,6 +2363,9 @@ mod tests {
             let p = cfg(mode, lang, "English", None, vocab).system_prompt().unwrap();
             std::fs::write(dir.join(format!("{name}.txt")), p).unwrap();
         }
+        let engineer = Settings { custom_vocab: vocab.into(), ..styled("translate", "engineer", "English") };
+        let p = EnhanceCfg::from_settings(&engineer).system_prompt().unwrap();
+        std::fs::write(dir.join("translate-engineer.txt"), p).unwrap();
     }
 
     /// Runs every line of ECHOFLOW_LIVE_CASES through the shipped enhance prompt
@@ -2270,7 +2373,8 @@ mod tests {
     /// each reply with the guard verdict and the word ratio. Re-check trick
     /// dictations on Sonnet AND Haiku after any prompt change. Also reads
     /// ECHOFLOW_LIVE_MODE (default prompt), ECHOFLOW_LIVE_LANG (default en),
-    /// ECHOFLOW_CLI_MODEL (default sonnet) and ECHOFLOW_LIVE_VOCAB. Run by hand:
+    /// ECHOFLOW_CLI_MODEL (default sonnet), ECHOFLOW_LIVE_VOCAB and ECHOFLOW_LIVE_STYLE
+    /// (Translate's "engineer" style). Run by hand:
     /// `cargo test --lib live_enhance_cases -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -2282,9 +2386,14 @@ mod tests {
             env("ECHOFLOW_LIVE_LANG", "en"),
             env("ECHOFLOW_CLI_MODEL", "sonnet"),
         );
-        let system = cfg(&mode, &lang, "English", None, &env("ECHOFLOW_LIVE_VOCAB", ""))
-            .system_prompt()
-            .expect("an enhance mode");
+        let settings = Settings {
+            output_mode: mode.clone(),
+            language_mode: lang.clone(),
+            translate_style: env("ECHOFLOW_LIVE_STYLE", "plain"),
+            custom_vocab: env("ECHOFLOW_LIVE_VOCAB", ""),
+            ..Settings::default()
+        };
+        let system = EnhanceCfg::from_settings(&settings).system_prompt().expect("an enhance mode");
         for said in cases.lines().map(str::trim).filter(|l| !l.is_empty()) {
             let started = Instant::now();
             let reply = enhance::spawn_cli("claude", &model, &env("ECHOFLOW_CLI_EFFORT", "low"), &system)

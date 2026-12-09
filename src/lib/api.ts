@@ -72,6 +72,7 @@ export interface Settings {
   output_mode: OutputMode;
   translate_target: string;
   translate_from: string | null; // Translate source code; null = auto-detect
+  translate_style: string; // Translate wording: "plain" | "engineer" (senior engineer voice, English target only)
   restore_diacritics: boolean;
   voice_commands: boolean; // raw mode: spoken "new line"/"period"/... -> real punctuation
   mix_arabic: boolean; // English lock + AI step: keep spoken Arabic words for the AI to translate

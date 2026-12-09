@@ -83,10 +83,11 @@ fn build_tray_menu(app: &tauri::AppHandle, mode: &str) -> tauri::Result<Menu<tau
         CheckMenuItem::with_id(app, "mode_polish", "Clean writing", true, mode == "polish", None::<&str>)?;
     let prompt =
         CheckMenuItem::with_id(app, "mode_prompt", "Vibe engineer", true, mode == "prompt", None::<&str>)?;
+    let translate_label = crate::commands::translate_menu_label(&app.state::<AppState>().settings.read());
     let translate = CheckMenuItem::with_id(
         app,
         "mode_translate",
-        "Translate to English",
+        translate_label,
         true,
         mode == "translate",
         None::<&str>,
