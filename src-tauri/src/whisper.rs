@@ -139,28 +139,9 @@ impl WhisperEngine {
         cancel: &Arc<AtomicBool>,
     ) -> Result<Transcript> {
         let threads = whisper_threads();
-
-        // Settle on the language up front. A forced mode wins; otherwise run a
-        // cheap detect pass on the mel so we know the language (and its
-        // probability) BEFORE decoding — this is what lets auto mode pick up the
-        // Arabic dialect prime and report an honest confidence. Doing it once
-        // here also keeps every window of a long dictation on the SAME language,
-        // instead of re-detecting (and possibly disagreeing) window to window.
-        let (language, confidence): (String, f32) = match language_mode {
-            "auto" | "" => {
-                let mut state = self
-                    .ctx
-                    .create_state()
-                    .map_err(|e| anyhow!("failed to create whisper state: {e}"))?;
-                detect_language(&mut state, audio_16k_mono, threads).unwrap_or_else(|e| {
-                    log::warn!("language detect failed, falling back to auto: {e}");
-                    ("auto".to_string(), 0.0)
-                })
-            }
-            // Any explicit code is honored as a forced language: en, ar, and the
-            // European set (fr/de/es/it/pt/nl...) all skip detection.
-            code => (code.to_string(), 1.0),
-        };
+        let (language, confidence) = self.settle_language(audio_16k_mono, language_mode, threads)?;
+        let prompt = build_initial_prompt(&language, translate, dialect, vocab, mixed);
+        let prompt = prompt.as_deref();
 
         // Short clips (almost all dictation) take the simple single-pass path —
         // byte-for-byte the old behavior. Only genuinely long dictation is decoded
@@ -172,7 +153,7 @@ impl WhisperEngine {
         let sr = crate::audio::TARGET_RATE as usize;
         let long = audio_16k_mono.len() > (LONG_AUDIO_SECS * sr as f32) as usize;
         if !long || language == "auto" {
-            return self.decode_buffer(audio_16k_mono, &language, confidence, translate, dialect, vocab, mixed, threads, cancel);
+            return self.decode_buffer(audio_16k_mono, &language, confidence, translate, prompt, threads, cancel);
         }
 
         let bounds = split_at_silence(audio_16k_mono, sr);
@@ -185,8 +166,7 @@ impl WhisperEngine {
             if cancel.load(Ordering::Relaxed) {
                 return Err(anyhow!("canceled"));
             }
-            let part =
-                self.decode_buffer(&audio_16k_mono[lo..hi], &language, confidence, translate, dialect, vocab, mixed, threads, cancel)?;
+            let part = self.decode_buffer(&audio_16k_mono[lo..hi], &language, confidence, translate, prompt, threads, cancel)?;
             logprobs.extend(part.avg_logprob);
             let offset_ms = (lo as f32 / sr as f32 * 1000.0) as i64;
             for mut seg in part.segments {
@@ -210,10 +190,82 @@ impl WhisperEngine {
         })
     }
 
+    /// One stretch of a take still being recorded (see `crate::early`): the same
+    /// decode as `transcribe`, plus `carry`, the last words of the stretch
+    /// before it, in the prompt between the dialect prime and the vocabulary.
+    /// A stretch decoded alone otherwise loses the spoken dialect: on his long
+    /// takes one stretch drifted to formal Arabic and repeated a word five times
+    /// until it saw the words before it. A decode that only echoes its own
+    /// prompt held no new speech and comes back empty.
+    #[allow(clippy::too_many_arguments)]
+    pub fn transcribe_window(
+        &self,
+        audio_16k_mono: &[f32],
+        language_mode: &str,
+        dialect: &str,
+        vocab: &str,
+        mixed: bool,
+        carry: &str,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Transcript> {
+        let threads = whisper_threads();
+        let (language, confidence) = self.settle_language(audio_16k_mono, language_mode, threads)?;
+        // whisper.cpp keeps only the last 224 prompt tokens, so a long carry
+        // would push the dialect prime out: drop carried words from the front
+        // until the whole prompt fits.
+        let mut words: Vec<&str> = carry.split_whitespace().collect();
+        let prompt = loop {
+            let p = build_prompt(&language, false, dialect, vocab, mixed, &words.join(" "));
+            let fits = p.as_deref().map_or(true, |p| self.ctx.tokenize(p, p.len().max(1)).map_or(true, |t| t.len() <= PROMPT_TOKENS));
+            if fits || words.is_empty() {
+                break p;
+            }
+            words.remove(0);
+        };
+        let mut t = self.decode_buffer(audio_16k_mono, &language, confidence, false, prompt.as_deref(), threads, cancel)?;
+        // Clean before these words become the next stretch's carry, so one
+        // stuck stretch cannot pass its loop on.
+        t.collapse_loops();
+        t.strip_credit_lines();
+        // A stretch of keyboard noise before the stop can still pass the voice
+        // gate; Whisper writes a stock phrase over it ("thanks for watching").
+        if crate::text::echoes_carry(&t.full_text, &words.join(" ")) || crate::text::is_silence_artifact(&t.full_text, None) {
+            log::info!("early decode: dropped a stretch that only repeated its prompt or a stock phrase: {:?}", t.full_text);
+            t.full_text.clear();
+            t.segments.clear();
+        }
+        Ok(t)
+    }
+
+    /// Settle on the language up front. A forced mode wins; otherwise run a
+    /// cheap detect pass on the mel so we know the language (and its
+    /// probability) BEFORE decoding: this is what lets auto mode pick up the
+    /// Arabic dialect prime and report an honest confidence. Doing it once
+    /// here also keeps every window of a long dictation on the SAME language,
+    /// instead of re-detecting (and possibly disagreeing) window to window.
+    fn settle_language(&self, audio_16k_mono: &[f32], language_mode: &str, threads: i32) -> Result<(String, f32)> {
+        Ok(match language_mode {
+            "auto" | "" => {
+                let mut state = self
+                    .ctx
+                    .create_state()
+                    .map_err(|e| anyhow!("failed to create whisper state: {e}"))?;
+                detect_language(&mut state, audio_16k_mono, threads).unwrap_or_else(|e| {
+                    log::warn!("language detect failed, falling back to auto: {e}");
+                    ("auto".to_string(), 0.0)
+                })
+            }
+            // Any explicit code is honored as a forced language: en, ar, and the
+            // European set (fr/de/es/it/pt/nl...) all skip detection.
+            code => (code.to_string(), 1.0),
+        })
+    }
+
     /// Decode a single 16 kHz mono buffer on a fresh state. `language` is a
     /// concrete code, or "auto" to let Whisper detect during the decode (the code
     /// it used is recovered after). This is the unit the long-form windower calls
     /// once per window and the short path calls once for the whole clip.
+    /// `prompt` is the initial prompt (see `build_initial_prompt`).
     #[allow(clippy::too_many_arguments)]
     fn decode_buffer(
         &self,
@@ -221,9 +273,7 @@ impl WhisperEngine {
         language: &str,
         confidence: f32,
         translate: bool,
-        dialect: &str,
-        vocab: &str,
-        mixed: bool,
+        prompt: Option<&str>,
         threads: i32,
         cancel: &Arc<AtomicBool>,
     ) -> Result<Transcript> {
@@ -243,11 +293,10 @@ impl WhisperEngine {
         params.set_print_progress(false);
         params.set_print_realtime(false);
         params.set_print_timestamps(false);
-        // Dictation is short and self-contained: don't carry decoded text forward
-        // as context between segments. Prevents the prior phrase from biasing (and
-        // hallucinating into) the next one — a common source of wrong words. Also
-        // why splitting a long clip into windows is safe: no cross-window context
-        // is lost because we never used any.
+        // No text carried over from an earlier `full()` call on this context.
+        // Inside one call whisper.cpp still conditions each 30 s window on the
+        // text before it (no_context only clears at the start), which also
+        // pushes the initial prompt out after the first window or so.
         params.set_no_context(true);
         // Temperature fallback: retry hotter when a decode is low-confidence,
         // which is common with strong accents.
@@ -290,16 +339,9 @@ impl WhisperEngine {
             params.set_abort_callback_user_data(&*abort_ctl as *const AbortCtl as *mut _);
         }
 
-        // Initial prompt biases the decoder. Two independent sources, combined:
-        //   - Arabic dictation gets an everyday-colloquial prime so the model stops
-        //     forcing Modern Standard Arabic onto dialect speech (the main reason
-        //     spoken Arabic transcribes badly). Applies whenever lang resolves to ar.
-        //   - The user's custom vocabulary (names / jargon / brands) so those exact
-        //     spellings are recognized instead of misheard. Applies to any language.
-        // `prompt` must outlive `params` (which borrows it) until `full()` runs, so
-        // it's bound here in the same scope.
-        let prompt = build_initial_prompt(language, translate, dialect, vocab, mixed);
-        if let Some(ref p) = prompt {
+        // Initial prompt biases the decoder (see `build_initial_prompt`). It is
+        // borrowed by `params` and outlives `full()` below.
+        if let Some(p) = prompt {
             params.set_initial_prompt(p);
         }
 
@@ -368,17 +410,16 @@ impl WhisperEngine {
     }
 }
 
-/// Above this many seconds a dictation is decoded in silence-aligned windows
-/// instead of a single call. Set HIGH on purpose: whisper.cpp already windows
-/// internally at 30 s with a shared state, so single-pass is both correct AND
-/// faster (our chunking re-creates state per window, ~1.6x slower). Chunking's
-/// real payoff is the per-window seam for streaming / cancel, which isn't wired
-/// yet — so we only engage it for genuinely extreme clips (>10 min), where
-/// keeping the decode bounded and interruptible beats raw speed. Lower this when
-/// streaming partials are built. Below it, the simple fast path runs unchanged.
+/// Above this many seconds a take decoded whole after the stop is decoded in
+/// silence-aligned windows instead of a single call, so one multi-minute decode
+/// stays bounded and interruptible. Most long takes never get here: their
+/// windows are decoded while they are recorded (`crate::early`), and this path
+/// only runs when that was off or the settings changed mid-take.
 const LONG_AUDIO_SECS: f32 = 600.0;
 const CHUNK_TARGET_SECS: f32 = 28.0; // aim per window (≈ whisper's own 30 s window)
-const CHUNK_MAX_SECS: f32 = 40.0; // hard cap before forcing a cut
+/// Prompt tokens whisper.cpp keeps (n_text_ctx / 2 - 1 = 223 for every model).
+const PROMPT_TOKENS: usize = 220;
+pub(crate) const CHUNK_MAX_SECS: f32 = 40.0; // hard cap before forcing a cut
 const SPLIT_SEARCH_SECS: f32 = 6.0; // hunt this far back from the cap for a quiet spot
 
 /// Partition long audio into contiguous windows of ~22-40 s, cutting at the
@@ -386,43 +427,54 @@ const SPLIT_SEARCH_SECS: f32 = 6.0; // hunt this far back from the cap for a qui
 /// than mid-word. Windows tile the whole buffer with no gaps or overlap.
 fn split_at_silence(samples: &[f32], sr: usize) -> Vec<(usize, usize)> {
     let n = samples.len();
-    let target = (CHUNK_TARGET_SECS * sr as f32) as usize;
-    let maxlen = (CHUNK_MAX_SECS * sr as f32) as usize;
-    let search = (SPLIT_SEARCH_SECS * sr as f32) as usize;
-    const FRAME: usize = 480; // 30 ms @ 16 kHz
-
     let mut bounds = Vec::new();
     let mut start = 0usize;
     while start < n {
-        if n - start <= maxlen {
-            bounds.push((start, n));
-            break;
-        }
-        // Search [start+target-search, start+max] for the lowest-energy frame.
-        let lo = start + target.saturating_sub(search);
-        let hi = (start + maxlen).min(n);
-        let mut cut = lo;
-        let mut quietest = f32::MAX;
-        let mut i = lo;
-        while i + FRAME <= hi {
-            let r = crate::vad::frame_rms(&samples[i..i + FRAME]);
-            if r < quietest {
-                quietest = r;
-                cut = i;
+        match first_cut(&samples[start..], sr) {
+            Some(cut) => {
+                bounds.push((start, start + cut));
+                start += cut;
             }
-            i += FRAME;
+            None => {
+                bounds.push((start, n));
+                break;
+            }
         }
-        // Always advance past `start` (guards a degenerate empty search window).
-        if cut <= start {
-            cut = hi;
-        }
-        bounds.push((start, cut));
-        start = cut;
     }
     if bounds.is_empty() {
         bounds.push((0, n));
     }
     bounds
+}
+
+/// Where the first window of `samples` ends: the quietest 30 ms frame between
+/// ~22 s and the 40 s cap. None while everything still fits in one window, so a
+/// recording in progress can ask again as it grows and get the cut
+/// `split_at_silence` would make on the finished take.
+pub(crate) fn first_cut(samples: &[f32], sr: usize) -> Option<usize> {
+    let n = samples.len();
+    let target = (CHUNK_TARGET_SECS * sr as f32) as usize;
+    let maxlen = (CHUNK_MAX_SECS * sr as f32) as usize;
+    let search = (SPLIT_SEARCH_SECS * sr as f32) as usize;
+    const FRAME: usize = 480; // 30 ms @ 16 kHz
+    if n <= maxlen {
+        return None;
+    }
+    let lo = target.saturating_sub(search);
+    let hi = maxlen;
+    let mut cut = lo;
+    let mut quietest = f32::MAX;
+    let mut i = lo;
+    while i + FRAME <= hi {
+        let r = crate::vad::frame_rms(&samples[i..i + FRAME]);
+        if r < quietest {
+            quietest = r;
+            cut = i;
+        }
+        i += FRAME;
+    }
+    // Always advance (guards a degenerate empty search window).
+    Some(if cut == 0 { hi } else { cut })
 }
 
 /// Thread count: measured on the 12700H (6P+8E hybrid), ggml gets SLOWER past
@@ -534,6 +586,12 @@ pub(crate) fn build_initial_prompt(
     vocab: &str,
     mixed: bool,
 ) -> Option<String> {
+    build_prompt(language, translate, dialect, vocab, mixed, "")
+}
+
+/// `build_initial_prompt` with `carry` (earlier words of the same take) placed
+/// after the primes and before the vocabulary.
+fn build_prompt(language: &str, translate: bool, dialect: &str, vocab: &str, mixed: bool, carry: &str) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     if language == "ar" && !translate {
         parts.push(dialect_prompt(dialect).to_string());
@@ -541,6 +599,9 @@ pub(crate) fn build_initial_prompt(
     // Before the vocabulary: whisper.cpp keeps the END of a long prompt.
     if mixed && language == "en" && !translate {
         parts.push(MIXED_PRIME.to_string());
+    }
+    if !carry.trim().is_empty() {
+        parts.push(carry.trim().to_string());
     }
     let terms = crate::text::vocab_terms(vocab);
     if !terms.is_empty() {

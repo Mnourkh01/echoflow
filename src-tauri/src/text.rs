@@ -257,6 +257,14 @@ pub fn strip_credit_lines(text: &str) -> Option<String> {
     Some(out.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
+/// True when a decode is nothing but a run of `carry` (the words before it that
+/// were in its prompt): Whisper continuing its prompt over audio it could not
+/// read. Four words at least, so a short real phrase said twice survives.
+pub fn echoes_carry(text: &str, carry: &str) -> bool {
+    let t = normalize_words(text);
+    t.split(' ').count() >= 4 && format!(" {} ", normalize_words(carry)).contains(&format!(" {t} "))
+}
+
 pub(crate) fn normalize_words(s: &str) -> String {
     s.chars()
         .filter(|c| c.is_alphanumeric() || c.is_whitespace())
@@ -298,6 +306,16 @@ mod silence_artifact_tests {
         assert!(is_silence_artifact("thanks for watching.", None));
         assert!(is_silence_artifact("ترجمة نانسي قنقر", None));
         assert!(!is_silence_artifact("Thank you.", None), "a real short thanks stays");
+    }
+
+    #[test]
+    fn a_stretch_that_only_repeats_its_carry_is_an_echo() {
+        use super::echoes_carry;
+        let carry = "بدنا نعمل merge للـ PR وبعدين نشوف الـ release إن شاء الله";
+        assert!(echoes_carry("نشوف الـ release إن شاء الله", carry));
+        assert!(!echoes_carry("إن شاء الله", carry), "a short phrase said again stays");
+        assert!(!echoes_carry("نشوف الـ release بكرا الصبح", carry), "new words stay");
+        assert!(!echoes_carry("", carry));
     }
 
     #[test]

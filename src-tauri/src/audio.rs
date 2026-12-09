@@ -27,12 +27,58 @@ pub struct RecordingHandle {
     /// Set by the stream's error callback, e.g. the mic was unplugged mid-take.
     failed: Arc<AtomicBool>,
     join: JoinHandle<Result<CapturedAudio>>,
+    tap: AudioTap,
+}
+
+/// Read access to a take's samples while it is still recording, for decoding
+/// finished stretches early. The capture thread keeps appending; `stop` empties
+/// the buffer after setting `ended`, so a reader never mistakes the end of a
+/// take for a pause.
+#[derive(Clone)]
+pub struct AudioTap {
+    pub(crate) buffer: Arc<Mutex<Vec<f32>>>,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub(crate) ended: Arc<AtomicBool>,
+}
+
+impl AudioTap {
+    /// Frames (samples per channel) captured so far.
+    pub fn frames(&self) -> usize {
+        self.buffer.lock().len() / self.channels.max(1) as usize
+    }
+
+    /// A copy of the interleaved samples of frames `from..to` (to the current
+    /// end if shorter). The buffer is shared with the capture callback, so the
+    /// lock is held only for the copy itself.
+    pub fn read_range(&self, from: usize, to: usize) -> Vec<f32> {
+        let ch = self.channels.max(1) as usize;
+        // Filled with a non-zero value so every page is written now, before
+        // the lock: a zeroed allocation would fault its pages in during the
+        // copy below, while the capture callback waits.
+        let mut out = vec![1.0f32; to.saturating_sub(from) * ch];
+        let buf = self.buffer.lock();
+        let end = (to * ch).min(buf.len());
+        let start = (from * ch).min(end);
+        out[..end - start].copy_from_slice(&buf[start..end]);
+        drop(buf);
+        out.truncate(end - start);
+        out
+    }
+
+    pub fn ended(&self) -> bool {
+        self.ended.load(Ordering::SeqCst)
+    }
 }
 
 impl RecordingHandle {
     /// The device reported an error since capture started (unplugged, lost).
     pub fn failed(&self) -> bool {
         self.failed.load(Ordering::SeqCst)
+    }
+
+    pub fn tap(&self) -> AudioTap {
+        self.tap.clone()
     }
 
     /// Stop capture and return everything recorded so far.
@@ -72,7 +118,9 @@ pub fn start(device_name: Option<String>, level: Arc<AtomicU32>) -> Result<Recor
     let stop_thread = stop_flag.clone();
     let failed = Arc::new(AtomicBool::new(false));
     let failed_thread = failed.clone();
-    let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<(u32, u16)>>();
+    let buffer = Arc::new(Mutex::new(Vec::<f32>::new()));
+    let buffer_thread = buffer.clone();
 
     let join = std::thread::spawn(move || -> Result<CapturedAudio> {
         let host = cpal::default_host();
@@ -98,7 +146,7 @@ pub fn start(device_name: Option<String>, level: Arc<AtomicU32>) -> Result<Recor
         let config = device.default_input_config()?;
         let sample_rate = config.sample_rate().0;
         let channels = config.channels();
-        let buffer = Arc::new(Mutex::new(Vec::<f32>::new()));
+        let buffer = buffer_thread;
         let err_fn = move |e| {
             log::error!("audio stream error: {e}");
             failed_thread.store(true, Ordering::SeqCst);
@@ -143,7 +191,7 @@ pub fn start(device_name: Option<String>, level: Arc<AtomicU32>) -> Result<Recor
         };
 
         stream.play()?;
-        ready_tx.send(Ok(())).ok();
+        ready_tx.send(Ok((sample_rate, channels))).ok();
 
         while !stop_thread.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(20));
@@ -162,7 +210,10 @@ pub fn start(device_name: Option<String>, level: Arc<AtomicU32>) -> Result<Recor
     // caller holds the recording slot (and may be on the main thread), and a
     // Bluetooth profile switch can stall the open for a long time.
     match ready_rx.recv_timeout(OPEN_TIMEOUT) {
-        Ok(Ok(())) => Ok(RecordingHandle { stop_flag, failed, join }),
+        Ok(Ok((sample_rate, channels))) => {
+            let tap = AudioTap { buffer, sample_rate, channels, ended: stop_flag.clone() };
+            Ok(RecordingHandle { stop_flag, failed, join, tap })
+        }
         Ok(Err(e)) => Err(e),
         Err(mpsc::RecvTimeoutError::Timeout) => {
             // The thread notices the flag once the stream finally opens.
@@ -414,15 +465,25 @@ fn normalize_loudness(samples: &mut [f32], target_rms: f32, max_gain: f32) {
 ///   5. normalize  — gain computed on the speech-only clip, so long silences can
 ///                   no longer skew the RMS and over/under-boost the voice
 pub fn prepare_for_whisper(captured: &CapturedAudio, denoise: bool) -> Vec<f32> {
-    let mut mono = to_mono(&captured.samples, captured.channels);
-    high_pass(&mut mono, captured.sample_rate, 80.0);
-    let mut out = if denoise {
-        let m48 = resample(&mono, captured.sample_rate, 48_000);
+    let mono = to_mono(&captured.samples, captured.channels);
+    finish_for_whisper(clean_16k(mono, captured.sample_rate, denoise))
+}
+
+/// Steps 1-3 of `prepare_for_whisper`: high-pass, optional RNNoise, 16 kHz.
+fn clean_16k(mut mono: Vec<f32>, sample_rate: u32, denoise: bool) -> Vec<f32> {
+    high_pass(&mut mono, sample_rate, 80.0);
+    if denoise {
+        let m48 = resample(&mono, sample_rate, 48_000);
         let clean = denoise_48k(&m48);
         resample(&clean, 48_000, TARGET_RATE)
     } else {
-        resample_to_16k(&mono, captured.sample_rate)
-    };
+        resample_to_16k(&mono, sample_rate)
+    }
+}
+
+/// Steps 4-5 of `prepare_for_whisper` on clean 16 kHz audio: VAD trim, loudness,
+/// and padding to one second.
+pub fn finish_for_whisper(mut out: Vec<f32>) -> Vec<f32> {
     // VAD: drop silence so Whisper decodes only speech — faster, and far less
     // likely to hallucinate words during quiet stretches. Conservative; returns
     // the clip unchanged if it can't confidently find speech.
@@ -433,6 +494,30 @@ pub fn prepare_for_whisper(captured: &CapturedAudio, denoise: bool) -> Vec<f32> 
         out.resize(min_len, 0.0);
     }
     out
+}
+
+/// Lead-in decoded and thrown away in front of a stretch cut from a longer take,
+/// so the high-pass, the resampler and RNNoise have settled by its first sample.
+pub const SECTION_LEAD_SECS: f32 = 0.5;
+
+/// Clean 16 kHz audio for the stretch of a take that starts at frame `from`,
+/// given `interleaved` samples that start `lead` frames earlier (at most
+/// `SECTION_LEAD_SECS`). The lead-in is filtered with the stretch and then cut
+/// off, so stretches cut at the same frames join up like the whole take.
+pub fn section_16k(interleaved: &[f32], sample_rate: u32, channels: u16, lead: usize, denoise: bool) -> Vec<f32> {
+    let clean = clean_16k(to_mono(interleaved, channels), sample_rate, denoise);
+    let skip = frames_to_16k(lead, sample_rate).min(clean.len());
+    clean[skip..].to_vec()
+}
+
+/// A frame count at `sample_rate` as a 16 kHz sample count.
+pub fn frames_to_16k(frames: usize, sample_rate: u32) -> usize {
+    (frames as u64 * TARGET_RATE as u64 / sample_rate.max(1) as u64) as usize
+}
+
+/// A 16 kHz sample count as a frame count at `sample_rate`.
+pub fn frames_from_16k(samples: usize, sample_rate: u32) -> usize {
+    (samples as u64 * sample_rate as u64 / TARGET_RATE as u64) as usize
 }
 
 #[cfg(test)]

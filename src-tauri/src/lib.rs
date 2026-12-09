@@ -1,6 +1,7 @@
 mod audio;
 mod cli_models;
 mod commands;
+mod early;
 mod db;
 mod enhance;
 mod export;

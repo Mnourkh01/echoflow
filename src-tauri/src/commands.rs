@@ -13,6 +13,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 
 use crate::audio;
+use crate::early;
 use crate::enhance;
 use crate::export;
 use crate::models::{
@@ -704,15 +705,100 @@ Never a reply, never an answer, never new content.",
 }
 
 /// Start the slow parts of a dictation while the user is still talking: launch
-/// the AI CLI for the enhance step (~1.5 s of startup), then reload the Whisper
-/// model if the idle monitor freed it. Runs off the hotkey thread.
+/// the AI CLI for the enhance step (~1.5 s of startup), start decoding finished
+/// stretches of a long take, then reload the Whisper model if the idle monitor
+/// freed it. Runs off the hotkey thread.
 pub fn prepare_while_recording(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
         let state = app.state::<AppState>();
         prespawn_cli(&state);
+        spawn_early_decode(&app);
         state.warmup();
     });
+}
+
+/// How a take is decoded, from one settings snapshot. The stretches decoded
+/// while recording are used at the stop only when this still matches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TakeDecode {
+    model: String,
+    decode_lang: String,
+    dialect: String,
+    vocab: String,
+    primed: bool,
+    denoise: bool,
+}
+
+impl TakeDecode {
+    fn from_settings(s: &Settings) -> Self {
+        let decode_lang = decode_language(&s.output_mode, &s.language_mode, &effective_translate_from(s));
+        // Opt-in mixed Arabic + English: only an English-locked take whose AI step
+        // can translate the Arabic it keeps. Raw mode would type Arabic script.
+        let primed = s.mix_arabic && decode_lang == "en" && matches!(s.output_mode.as_str(), "polish" | "prompt");
+        Self {
+            model: s.model.clone(),
+            decode_lang,
+            dialect: s.dialect.clone(),
+            vocab: s.custom_vocab.clone(),
+            primed,
+            denoise: s.noise_suppression,
+        }
+    }
+
+    fn key(&self) -> String {
+        format!("{self:?}")
+    }
+}
+
+/// Decode a long take's finished stretches while it is still being recorded
+/// (see `crate::early`). ECHOFLOW_EARLY_DECODE=0 turns it off.
+fn spawn_early_decode(app: &AppHandle) {
+    if std::env::var("ECHOFLOW_EARLY_DECODE").is_ok_and(|v| v == "0") {
+        return;
+    }
+    let state = app.state::<AppState>();
+    let slot = state.warm_slot();
+    if slot == 0 {
+        return; // the recording already ended
+    }
+    let Some(tap) = state.recording.lock().as_ref().map(|h| h.tap()) else {
+        return;
+    };
+    let take = TakeDecode::from_settings(&state.settings.read());
+    let key = take.key();
+    let app = app.clone();
+    let (language, denoise) = (take.decode_lang.clone(), take.denoise);
+    let decode: early::Decode = Box::new(move |audio, lang, carry, cancel| {
+        let state = app.state::<AppState>();
+        // Settings changed mid-take (another model, say): the stop decodes the
+        // whole take anyway, so stop here instead of reloading the old model.
+        if TakeDecode::from_settings(&state.settings.read()) != take {
+            anyhow::bail!("settings changed during the take");
+        }
+        state.transcribe_window(audio, &take.model, lang, &take.dialect, &take.vocab, take.primed, carry, Some(cancel))
+    });
+    state.park_early(slot, early::spawn(tap, language, denoise, key, decode));
+}
+
+/// The rest of a take whose first stretches were decoded while recording: the
+/// tail after them (with the last words before it as context), then one
+/// transcript for the whole take.
+fn decode_rest_of_take(
+    state: &AppState,
+    mut o: early::EarlyOutput,
+    tail: Option<Vec<f32>>,
+    take: &TakeDecode,
+) -> anyhow::Result<crate::whisper::Transcript> {
+    if let Some(audio) = tail {
+        let carry = early::carry_of(&o.stretches);
+        let t = state.transcribe_window(&audio, &take.model, &o.language, &take.dialect, &take.vocab, take.primed, &carry, None)?;
+        if o.language.len() != 2 {
+            o.language = t.language.clone();
+        }
+        o.stretches.push(early::Stretch { audio, transcript: t });
+    }
+    Ok(early::join(&o.stretches, &o.language, o.confidence))
 }
 
 fn prespawn_cli(state: &AppState) {
@@ -811,6 +897,9 @@ pub fn end_recording(state: &AppState, inject: bool) -> Result<Option<RecordingR
         .lock()
         .take()
         .ok_or_else(|| "not recording".to_string())?;
+    // The stretches decoded while recording; taken before the slot closes,
+    // which would stop the worker. Dropped unused on every exit below.
+    let early = state.take_early();
     // The CLI pre-spawned for this recording, if any. Taken first so every exit
     // below, the early discards included, stops it when it goes unused.
     let warm = state.take_warm_cli();
@@ -836,19 +925,7 @@ pub fn end_recording(state: &AppState, inject: bool) -> Result<Option<RecordingR
         0
     };
 
-    let denoise = state.settings.read().noise_suppression;
-    let audio_16k = audio::prepare_for_whisper(&captured, denoise);
-
-    // On disk before any decode or AI step, so a failure later never loses what
-    // was said. Discards and cancels below drop it; a failed decode keeps it.
-    let stamp = Utc::now().timestamp_millis();
-    let mut take_audio = TakeAudio::new(state.paths.new_audio_path(stamp));
-    match write_wav_16k(&take_audio.path, &audio_16k) {
-        Ok(()) => take_audio.written = true,
-        Err(e) => log::warn!("could not save the take's audio, continuing without it: {e}"),
-    }
-
-    let (model, lang_mode, dialect, vocab, auto_type, auto_copy, keep_line_breaks, voice_commands, output_mode, translate_target, mix_arabic, cfg) = {
+    let (model, lang_mode, dialect, vocab, auto_type, auto_copy, keep_line_breaks, voice_commands, output_mode, translate_target, cfg, take_cfg) = {
         let s = state.settings.read();
         (
             s.model.clone(),
@@ -861,17 +938,52 @@ pub fn end_recording(state: &AppState, inject: bool) -> Result<Option<RecordingR
             s.voice_commands,
             s.output_mode.clone(),
             s.translate_target.clone(),
-            s.mix_arabic,
             EnhanceCfg::from_settings(&s),
+            TakeDecode::from_settings(&s),
         )
     };
-    let decode_lang = decode_language(&output_mode, &lang_mode, &cfg.from);
+
+    // Stretches decoded while the user was still talking, when the take was
+    // long enough for any and the settings did not change since it began.
+    let early = early
+        .filter(|h| h.key == take_cfg.key())
+        .and_then(|h| h.finish(&|| state.transcribe_canceled()))
+        .filter(|o| !o.stretches.is_empty());
+    if state.transcribe_canceled() {
+        log::info!("transcription canceled by user; clip discarded");
+        return Ok(None);
+    }
+    let early_tail = early
+        .as_ref()
+        .and_then(|o| early::tail(&captured, o.consumed, take_cfg.denoise));
+    let audio_16k = match &early {
+        Some(o) => {
+            let mut all = early::joined_audio(&o.stretches);
+            all.extend_from_slice(early_tail.as_deref().unwrap_or_default());
+            log::info!(
+                "early decode: {} stretches done while recording, {:.0} s left at the stop",
+                o.stretches.len(),
+                early_tail.as_ref().map_or(0, |t| t.len()) as f32 / audio::TARGET_RATE as f32
+            );
+            all
+        }
+        None => audio::prepare_for_whisper(&captured, take_cfg.denoise),
+    };
+
+    // On disk before any decode or AI step, so a failure later never loses what
+    // was said. Discards and cancels below drop it; a failed decode keeps it.
+    let stamp = Utc::now().timestamp_millis();
+    let mut take_audio = TakeAudio::new(state.paths.new_audio_path(stamp));
+    match write_wav_16k(&take_audio.path, &audio_16k) {
+        Ok(()) => take_audio.written = true,
+        Err(e) => log::warn!("could not save the take's audio, continuing without it: {e}"),
+    }
+
+    let decode_lang = take_cfg.decode_lang.clone();
     if decode_lang != lang_mode {
         log::info!("{output_mode}: listening for '{decode_lang}' (translate source), not '{lang_mode}'");
     }
-    // Opt-in mixed Arabic + English: only an English-locked take whose AI step
-    // can translate the Arabic it keeps. Raw mode would type Arabic script.
-    let primed = mix_arabic && decode_lang == "en" && matches!(output_mode.as_str(), "polish" | "prompt");
+    let primed = take_cfg.primed;
 
     // A Translate source he picked is a promise: speech in another language is
     // refused before any decode or AI call, so no AI credit is spent. Forced
@@ -894,8 +1006,12 @@ pub fn end_recording(state: &AppState, inject: bool) -> Result<Option<RecordingR
     // built-in translate task), so native text is the right input for it.
     // A user cancel (the cancel button while transcribing) surfaces as a decode
     // error with the cancel flag set; treat it as a quiet discard, not an error.
+    let decoded = match early {
+        Some(o) => decode_rest_of_take(state, o, early_tail, &take_cfg),
+        None => state.transcribe(&audio_16k, &model, &decode_lang, false, &dialect, &vocab, primed),
+    };
     let mut transcript =
-        match state.transcribe(&audio_16k, &model, &decode_lang, false, &dialect, &vocab, primed) {
+        match decoded {
             Ok(t) => t,
             Err(_) if state.transcribe_canceled() => {
                 log::info!("transcription canceled by user; clip discarded");

@@ -11,6 +11,7 @@ use parking_lot::{Mutex, RwLock};
 
 use crate::audio::RecordingHandle;
 use crate::db::Db;
+use crate::early::EarlyHandle;
 use crate::enhance::CliSession;
 use crate::models::Settings;
 use crate::paths::AppPaths;
@@ -49,7 +50,11 @@ pub struct AppState {
     /// The AI CLI pre-spawned when the current recording began, parked until
     /// its transcript is ready (see `enhance::CliSession`).
     warm_cli: Mutex<Option<CliSession>>,
-    /// Which recording may park a CLI in `warm_cli`; 0 means none may.
+    /// The worker decoding the current recording's finished stretches while it
+    /// is still being recorded (see `crate::early`).
+    early: Mutex<Option<EarlyHandle>>,
+    /// Which recording may park a CLI in `warm_cli` or a worker in `early`;
+    /// 0 means none may.
     warm_slot: AtomicU64,
     /// Source of `warm_slot` values, one per recording.
     warm_seq: AtomicU64,
@@ -87,6 +92,7 @@ impl AppState {
             last_activity: Mutex::new(Instant::now()),
             target_window: Mutex::new(None),
             warm_cli: Mutex::new(None),
+            early: Mutex::new(None),
             warm_slot: AtomicU64::new(0),
             warm_seq: AtomicU64::new(0),
             settings_ok: AtomicBool::new(settings_ok),
@@ -133,11 +139,31 @@ impl AppState {
     }
 
     /// Close the slot and hand back the parked CLI, if any. Every path that ends
-    /// a recording calls this, so a pre-spawned process never outlives it.
+    /// a recording calls this, so a pre-spawned process never outlives it. An
+    /// early-decode worker still parked is dropped here, which stops it:
+    /// `end_recording` takes its worker first.
     pub fn take_warm_cli(&self) -> Option<CliSession> {
         let mut parked = self.warm_cli.lock();
         self.warm_slot.store(0, Ordering::SeqCst);
+        drop(self.early.lock().take());
         parked.take()
+    }
+
+    /// Park the early-decode worker for recording `slot`; dropped (stopped) at
+    /// once if that recording already ended. The slot is checked under the
+    /// `early` lock that `take_warm_cli` takes after closing the slot, so a
+    /// worker can't slip in after its recording was closed.
+    pub fn park_early(&self, slot: u64, handle: EarlyHandle) {
+        let mut parked = self.early.lock();
+        if self.warm_slot.load(Ordering::SeqCst) == slot {
+            *parked = Some(handle);
+        }
+    }
+
+    /// The current recording's early-decode worker, taken by `end_recording`
+    /// before it closes the slot.
+    pub fn take_early(&self) -> Option<EarlyHandle> {
+        self.early.lock().take()
     }
 
     pub fn is_recording(&self) -> bool {
@@ -258,6 +284,24 @@ impl AppState {
         // is visible after the fact (the "becomes unresponsive after ~2h" report).
         log::info!("transcribe finished; rss = {:.0} MB", crate::mem::rss_mb());
         result
+    }
+
+    /// One stretch of a take (see `WhisperEngine::transcribe_window`). `cancel`
+    /// is the early-decode worker's flag; None means the user's cancel button.
+    #[allow(clippy::too_many_arguments)]
+    pub fn transcribe_window(
+        &self,
+        audio_16k: &[f32],
+        model: &str,
+        language: &str,
+        dialect: &str,
+        vocab: &str,
+        mixed: bool,
+        carry: &str,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<Transcript> {
+        let cancel = cancel.unwrap_or(&self.cancel_transcribe);
+        self.with_engine(model, |e| e.transcribe_window(audio_16k, language, dialect, vocab, mixed, carry, cancel))
     }
 
     /// Language ID on a take, no decode (see `WhisperEngine::detect`).

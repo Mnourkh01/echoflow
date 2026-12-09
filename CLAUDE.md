@@ -91,6 +91,17 @@ and already installed on this machine.
   Arabic letters (an Arabic decode writes "karmetta" as كراميته): on his takes
   Sonnet then wrote the listed spelling 7 of 8 times instead of "Corindo".
   English sound-alikes are NOT mapped (that picked the wrong listed name).
+- Long takes are decoded while they are recorded (`early.rs`): a worker cuts
+  the growing recording at pauses into 22-40 s stretches (`whisper::first_cut`)
+  and decodes each with the last 25 words of the stretch before it in the
+  prompt (`transcribe_window`; without them a stretch drifted to formal
+  Arabic). At the stop only the rest is decoded. Takes under ~40 s decode
+  nothing early. A stretch or tail is skipped only with under 0.3 s of voice
+  (`early::has_voice`; the whole-take gate called one sentence after a long
+  pause silence). Every path that ends a take drops the parked worker via
+  `take_warm_cli()`; `end_recording` takes it first (`take_early`). Settings
+  changed mid-take, or `ECHOFLOW_EARLY_DECODE=0`, decode the whole take after
+  the stop. Measure with `early::tests::replay_live_take` on real WAVs.
 - Enhance modes on the CLI engine pre-spawn `claude` the moment recording
   starts (`commands::prepare_while_recording`), so its ~1.5 s startup overlaps
   the speech; the result is taken from the stream-json `result` event, not
