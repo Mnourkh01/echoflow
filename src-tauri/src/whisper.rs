@@ -760,6 +760,128 @@ mod tests {
         eprintln!("decoded {audio_secs:.0} s of audio in {decode:.1} s");
     }
 
+    /// The app's decode settings with a hand-written initial prompt (`-` for
+    /// none). Returns the wall time and the transcript.
+    fn decode_with_prompt(engine: &WhisperEngine, audio: &[f32], lang: &str, prompt: &str) -> (f64, Transcript) {
+        let t0 = std::time::Instant::now();
+        let mut state = engine.ctx.create_state().unwrap();
+        let mut params = FullParams::new(SamplingStrategy::BeamSearch { beam_size: 5, patience: -1.0 });
+        params.set_n_threads(whisper_threads());
+        params.set_print_special(false);
+        params.set_print_progress(false);
+        params.set_print_realtime(false);
+        params.set_print_timestamps(false);
+        params.set_no_context(true);
+        params.set_temperature(0.0);
+        params.set_temperature_inc(0.2);
+        params.set_suppress_nst(true);
+        params.set_language(Some(lang));
+        if prompt != "-" {
+            params.set_initial_prompt(prompt);
+        }
+        state.full(params, audio).unwrap();
+        let eot = engine.ctx.token_eot();
+        let (mut lp, mut n) = (0.0f64, 0u32);
+        let mut text = String::new();
+        for i in 0..state.full_n_segments().unwrap() {
+            for j in 0..state.full_n_tokens(i).unwrap_or(0) {
+                if let Ok(tok) = state.full_get_token_data(i, j) {
+                    if tok.id < eot {
+                        lp += tok.plog as f64;
+                        n += 1;
+                    }
+                }
+            }
+            let s = state.full_get_segment_text_lossy(i).unwrap_or_default();
+            if !s.trim().is_empty() {
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(s.trim());
+            }
+        }
+        let t = Transcript {
+            full_text: text,
+            language: lang.to_string(),
+            language_confidence: 1.0,
+            segments: Vec::new(),
+            avg_logprob: (n > 0).then(|| (lp / n as f64) as f32),
+        };
+        (t0.elapsed().as_secs_f64(), t)
+    }
+
+    /// Prompt experiment over real dictations: decode every clip once per prompt
+    /// in ECHOFLOW_REPLAY_PROMPTS (`|`-separated; `-` means no prompt), with the
+    /// app's decode settings, in ECHOFLOW_REPLAY_LANG (default "ar"). One
+    /// tab-separated line per clip and prompt on stdout: file, prompt index,
+    /// seconds, mean logprob, text.
+    #[test]
+    #[ignore]
+    fn replay_prompt_bench() {
+        let (engine, files) = replay_setup();
+        let lang = std::env::var("ECHOFLOW_REPLAY_LANG").unwrap_or_else(|_| "ar".into());
+        let prompts: Vec<String> = std::env::var("ECHOFLOW_REPLAY_PROMPTS")
+            .expect("ECHOFLOW_REPLAY_PROMPTS")
+            .split('|')
+            .map(|s| s.trim().to_string())
+            .collect();
+        let decode = |audio: &[f32], prompt: &str| decode_with_prompt(&engine, audio, &lang, prompt);
+        // The first decode pays the GPU pipeline setup; keep it out of the numbers.
+        decode(&read_wav_16k_mono(&files[0]), &prompts[0]);
+        for f in &files {
+            let audio = read_wav_16k_mono(f);
+            for (pi, p) in prompts.iter().enumerate() {
+                let (secs, t) = decode(&audio, p);
+                println!(
+                    "{}\t{pi}\t{secs:.2}\t{:.3}\t{}",
+                    f.file_name().unwrap().to_string_lossy(),
+                    t.avg_logprob.unwrap_or(0.0),
+                    t.full_text.replace(['\t', '\n'], " ")
+                );
+            }
+        }
+    }
+
+    /// Long dictations decoded two ways: one pass over the whole clip (today) and
+    /// silence-aligned windows decoded one by one (what decoding during the
+    /// recording would do). Same language and prompt as the app's Arabic path.
+    /// Lines on stdout: file, "whole"/"windows", seconds, window count, text.
+    #[test]
+    #[ignore]
+    fn replay_window_bench() {
+        let (engine, files) = replay_setup();
+        let lang = std::env::var("ECHOFLOW_REPLAY_LANG").unwrap_or_else(|_| "ar".into());
+        let vocab = std::env::var("ECHOFLOW_REPLAY_VOCAB").unwrap_or_default();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let threads = whisper_threads();
+        let prompt = build_initial_prompt(&lang, false, "auto", &vocab, false);
+        engine.transcribe(&read_wav_16k_mono(&files[0]), &lang, false, "auto", &vocab, false, &cancel).unwrap();
+        for f in &files {
+            let audio = read_wav_16k_mono(f);
+            let name = f.file_name().unwrap().to_string_lossy().to_string();
+            let t0 = std::time::Instant::now();
+            let whole = engine.decode_buffer(&audio, &lang, 1.0, false, prompt.as_deref(), threads, &cancel).unwrap();
+            println!("{name}\twhole\t{:.2}\t1\t{}", t0.elapsed().as_secs_f64(), whole.full_text);
+            let bounds = split_at_silence(&audio, 16_000);
+            let t0 = std::time::Instant::now();
+            let mut parts = Vec::new();
+            let mut slowest = 0f64;
+            for &(lo, hi) in &bounds {
+                let w0 = std::time::Instant::now();
+                let p = engine.decode_buffer(&audio[lo..hi], &lang, 1.0, false, prompt.as_deref(), threads, &cancel).unwrap();
+                slowest = slowest.max(w0.elapsed().as_secs_f64());
+                parts.push(p.full_text);
+            }
+            println!(
+                "{name}\twindows\t{:.2}\t{}\t{}\tlast {:.2}",
+                t0.elapsed().as_secs_f64(),
+                bounds.len(),
+                parts.join(" "),
+                slowest
+            );
+        }
+    }
+
     /// Quiet-speech sweep: each clip is turned down, padded with a second of
     /// mic-floor noise on both sides, and run through the real capture pipeline
     /// (`prepare_for_whisper`, with and without RNNoise) before decoding. The
