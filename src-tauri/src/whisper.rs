@@ -35,6 +35,22 @@ pub struct Transcript {
 }
 
 impl Transcript {
+    /// Cut Whisper's subtitle credits (`text::strip_credit_lines`) from the text
+    /// and the segments. True when anything was cut.
+    pub fn strip_credit_lines(&mut self) -> bool {
+        let Some(text) = crate::text::strip_credit_lines(&self.full_text) else {
+            return false;
+        };
+        self.full_text = text;
+        for seg in &mut self.segments {
+            if let Some(t) = crate::text::strip_credit_lines(&seg.text) {
+                seg.text = t;
+            }
+        }
+        self.segments.retain(|s| !s.text.is_empty());
+        true
+    }
+
     /// Cut Whisper's runaway repeats (`text::collapse_loops`) to one copy in the
     /// text and in the segments, where a loop is often one segment decoded over
     /// and over. True when anything was cut.

@@ -917,6 +917,13 @@ pub fn end_recording(state: &AppState, inject: bool) -> Result<Option<RecordingR
     if whisper_loop {
         log::warn!("collapsed a Whisper repetition loop in the '{}' decode", transcript.language);
     }
+    if transcript.strip_credit_lines() {
+        log::info!("cut a Whisper subtitle credit from the '{}' decode", transcript.language);
+        if transcript.full_text.is_empty() {
+            log::info!("discarded recording: only a subtitle credit");
+            return Ok(None);
+        }
+    }
     // Language the user actually spoke (detected in auto mode, or the forced code).
     let source_lang = transcript.language.clone();
 
@@ -1033,6 +1040,7 @@ pub fn end_recording(state: &AppState, inject: bool) -> Result<Option<RecordingR
                             state.transcribe(&audio_16k, &model, &decode_lang, true, &dialect, &vocab, false)
                         {
                             t2.collapse_loops();
+                            t2.strip_credit_lines();
                             if crate::text::arabic_share(&t2.full_text) < 0.1 {
                                 t2.language = "en".to_string();
                                 if !vocab.trim().is_empty() {
@@ -1058,6 +1066,7 @@ pub fn end_recording(state: &AppState, inject: bool) -> Result<Option<RecordingR
         match state.transcribe(&audio_16k, &model, &decode_lang, false, &dialect, &vocab, false) {
             Ok(mut plain) => {
                 plain.collapse_loops();
+                plain.strip_credit_lines();
                 if !vocab.trim().is_empty() {
                     plain.full_text = crate::text::apply_custom_vocab(&plain.full_text, &vocab);
                     for seg in &mut plain.segments {

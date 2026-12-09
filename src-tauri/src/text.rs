@@ -226,6 +226,37 @@ const SILENCE_PHRASES: &[&str] = &[
     "شكراً للمشاهدة",
 ];
 
+/// Subtitle credits Whisper learned from captioned video and writes at the end
+/// of a stretch of audio. Nobody dictates them, so they are cut wherever they
+/// appear (two of his long Arabic takes ended with the Nancy Qanqar credit).
+const CREDIT_LINES: &[&str] = &[
+    "ترجمة نانسي قنقر",
+    "نانسي قنقر",
+    "Subtitles by the Amara.org community",
+    "subtitles by the amara.org community",
+];
+
+/// The text without Whisper's subtitle credits; None when there were none.
+pub fn strip_credit_lines(text: &str) -> Option<String> {
+    let mut out = text.to_string();
+    let mut changed = false;
+    for line in CREDIT_LINES {
+        while let Some(at) = out.find(line) {
+            // The credit's own full stop goes with it.
+            let mut end = at + line.len();
+            if let Some(c) = out[end..].chars().next().filter(|c| matches!(c, '.' | '،' | ',')) {
+                end += c.len_utf8();
+            }
+            out.replace_range(at..end, " ");
+            changed = true;
+        }
+    }
+    if !changed {
+        return None;
+    }
+    Some(out.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
 pub(crate) fn normalize_words(s: &str) -> String {
     s.chars()
         .filter(|c| c.is_alphanumeric() || c.is_whitespace())
@@ -267,6 +298,27 @@ mod silence_artifact_tests {
         assert!(is_silence_artifact("thanks for watching.", None));
         assert!(is_silence_artifact("ترجمة نانسي قنقر", None));
         assert!(!is_silence_artifact("Thank you.", None), "a real short thanks stays");
+    }
+
+    #[test]
+    fn subtitle_credits_are_cut_from_real_dictation() {
+        use super::strip_credit_lines;
+        assert_eq!(
+            strip_credit_lines("فهمت علي؟ هذا إشي إلنا نحن. ترجمة نانسي قنقر").as_deref(),
+            Some("فهمت علي؟ هذا إشي إلنا نحن.")
+        );
+        assert_eq!(
+            strip_credit_lines("send it today. Subtitles by the Amara.org community.").as_deref(),
+            Some("send it today.")
+        );
+        assert_eq!(strip_credit_lines("ترجمة نانسي قنقر").as_deref(), Some(""));
+        assert_eq!(
+            strip_credit_lines("item one - item two. ترجمة نانسي قنقر").as_deref(),
+            Some("item one - item two."),
+            "punctuation the speaker said stays"
+        );
+        assert!(strip_credit_lines("ترجمة الملف لبكرا").is_none(), "an ordinary translation request stays");
+        assert!(strip_credit_lines("Thank you.").is_none());
     }
 
     #[test]
