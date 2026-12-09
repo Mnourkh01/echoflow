@@ -87,7 +87,10 @@ and already installed on this machine.
   in `whisper.rs`) so dialectal Arabic can't misdetect as Farsi/Urdu.
 - Custom vocabulary = decoder bias (initial prompt) + deterministic fuzzy
   post-correction (`text::apply_custom_vocab`) + a preserve-spellings line in
-  the enhance system prompts.
+  the enhance system prompts. That line also says the names often arrive in
+  Arabic letters (an Arabic decode writes "karmetta" as كراميته): on his takes
+  Sonnet then wrote the listed spelling 7 of 8 times instead of "Corindo".
+  English sound-alikes are NOT mapped (that picked the wrong listed name).
 - Enhance modes on the CLI engine pre-spawn `claude` the moment recording
   starts (`commands::prepare_while_recording`), so its ~1.5 s startup overlaps
   the speech; the result is taken from the stream-json `result` event, not

@@ -676,13 +676,20 @@ impl EnhanceCfg {
             _ => return None,
         };
         // Keep the user's vocabulary intact, otherwise the model "corrects" names
-        // back to mishearings. Asking it to map sound-alikes onto these terms was
+        // back to mishearings. Mapping English sound-alikes onto these terms was
         // tried and rejected: Sonnet turned a misheard "Frenchman" into the wrong
-        // listed term. Whisper's own vocabulary prompt does that job instead.
+        // listed term. Arabic-letter spellings are a different case: an Arabic
+        // decode writes his Latin names as it heard them (karmetta came back in
+        // Arabic letters ~70 times and in Latin 5 times over 46 takes), and the
+        // model then invented "Corindo" for qrindo.
         let terms = crate::text::vocab_terms(&self.vocab);
         if !terms.is_empty() {
             system.push_str(&format!(
-                "\nPreserve these exact spellings wherever they appear: {}.",
+                "\nPreserve these exact spellings wherever they appear: {}. The speech \
+recognizer often writes these names in Arabic letters when it heard them inside Arabic \
+speech (for example كارميلو for Carmelo); an Arabic-letter word that is clearly one of them \
+by sound and context is written in the listed spelling. An ordinary word that only looks \
+similar stays that word.",
                 terms.join(", ")
             ));
         }
@@ -1981,6 +1988,9 @@ mod tests {
         let rule_at = s.rfind("FINAL RULE").expect("final rule");
         assert!(vocab_at < rule_at);
         assert!(s.contains("EchoFlow, Nour."), "{s}");
+        assert!(s.contains("in Arabic letters"), "names heard inside Arabic speech: {s}");
+        let none = cfg("polish", "en", "English", None, "  ").system_prompt().unwrap();
+        assert!(!none.contains("Arabic letters when"), "no vocabulary, no line");
     }
 
     #[test]
