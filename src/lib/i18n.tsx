@@ -45,16 +45,20 @@ const STRINGS = {
     ar: "يكتب ما قلته باللغة التي اخترتها بدون خطوة الذكاء الاصطناعي، لذلك لا تُترجم الكلمات من لغة أخرى.",
   },
   mode_translate_desc: {
-    en: "Speak Arabic or English (any dialect, mixed words are fine) and get clean, natural English. Uses the local CLI.",
-    ar: "تكلم بالعربي أو الإنجليزي (بأي لهجة، والكلمات المخلوطة لا مشكلة فيها) واحصل على إنجليزية واضحة وطبيعية. يستخدم الـCLI المحلي.",
+    en: "Speak Arabic or English (any dialect, mixed words are fine). It works out what you mean and writes it in English in the right voice: precise technical terms for dev work, natural wording for emails and messages. Uses the local CLI.",
+    ar: "تكلم بالعربي أو الإنجليزي (بأي لهجة، والكلمات المخلوطة لا مشكلة فيها). يفهم قصدك ويكتبه بالإنجليزية بالأسلوب المناسب: مصطلحات تقنية دقيقة لكلام البرمجة، وصياغة طبيعية للإيميلات والرسائل. يستخدم الـCLI المحلي.",
+  },
+  mode_translate_other_desc: {
+    en: "Speak any language and get a clean, natural translation in the language you picked. Uses the local CLI.",
+    ar: "تكلم بأي لغة واحصل على ترجمة واضحة وطبيعية باللغة التي اخترتها. يستخدم الـCLI المحلي.",
   },
   mode_translate_engineer_desc: {
     en: "Speak Arabic or English (any dialect, mixed words are fine) and get the clear English message a senior engineer would type, with the right technical terms. No code, nothing added. Uses the local CLI.",
     ar: "تكلم بالعربي أو الإنجليزي (بأي لهجة، والكلمات المخلوطة لا مشكلة فيها) واحصل على رسالة إنجليزية واضحة كما يكتبها مهندس خبير، مع المصطلحات التقنية الصحيحة. بدون كود وبدون إضافات. يستخدم الـCLI المحلي.",
   },
   mode_polish_desc: {
-    en: "Fixes grammar and wording so your speech reads like clean, natural writing, in the language you spoke. Uses the local CLI.",
-    ar: "يصحح القواعد والصياغة ليصبح كلامك نصاً واضحاً وطبيعياً، بنفس اللغة التي تحدثت بها. يستخدم الـCLI المحلي.",
+    en: "Works out what you mean and writes it in the right voice, in the language you spoke: precise technical terms for dev work, natural wording for emails and messages. Adds nothing you didn't say. Uses the local CLI.",
+    ar: "يفهم قصدك ويكتبه بالأسلوب المناسب وبنفس اللغة التي تحدثت بها: مصطلحات تقنية دقيقة لكلام البرمجة، وصياغة طبيعية للإيميلات والرسائل. لا يضيف شيئاً لم تقله. يستخدم الـCLI المحلي.",
   },
   mode_prompt_desc: {
     en: "Turns rough speech into clean writing in a senior engineer's voice, with the right technical terms. No code, nothing added. Uses the local CLI.",
@@ -130,10 +134,10 @@ const STRINGS = {
   },
   translate_to: { en: "Translate into", ar: "الترجمة إلى" },
   translate_from: { en: "Translate from", ar: "الترجمة من" },
-  translate_engineer: { en: "Write like a senior engineer", ar: "اكتب بأسلوب مهندس خبير" },
+  translate_engineer: { en: "Always write like a senior engineer", ar: "اكتب دائماً بأسلوب مهندس خبير" },
   translate_engineer_desc: {
-    en: "For dev talk: your words come out as the clear English message a senior engineer would type, with the right technical terms and your names kept. Nothing is added, and it never writes code.",
-    ar: "لكلام البرمجة: يخرج كلامك رسالة إنجليزية واضحة كما يكتبها مهندس خبير، مع المصطلحات التقنية الصحيحة والأسماء كما هي. لا يضيف أي شيء ولا يكتب أي كود.",
+    en: "Off: the voice follows what you say, so dev talk reads like an engineer and a message reads like a message. On: always the engineer voice.",
+    ar: "إيقاف: الأسلوب يتبع كلامك، فكلام البرمجة يُكتب كما يكتبه مهندس، والرسالة تُكتب كرسالة عادية. تشغيل: أسلوب المهندس دائماً.",
   },
   translate_from_hint: {
     en: "Auto detect works out which language you spoke. Pick one language and EchoFlow listens only for it, and types nothing when you speak another.",

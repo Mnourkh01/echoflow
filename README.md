@@ -40,7 +40,7 @@ Most dictation tools send your voice to a server, charge a monthly fee, and stru
 | | |
 |---|---|
 | **One hotkey, anywhere** | Press `Ctrl` + `Shift` + `Space` in any app to start, and again to stop. Prefer push to talk? Switch to hold mode in Settings. Inside the app, hold `Space`. `Esc` cancels a take. |
-| **Four output modes** | **Raw text** (fully offline), **Clean writing** (fixes grammar and filler words), **Vibe engineer** (rewrites rough dev talk in clear engineering language, without adding scope) and **Translate to English**. Switch from the header or the tray icon. |
+| **Four output modes** | **Raw text** (fully offline), **Clean writing** (works out what you mean and writes it in the right voice: engineering terms for dev work, natural wording for messages), **Vibe engineer** (rewrites rough dev talk in clear engineering language, without adding scope) and **Translate to English**. Switch from the header or the tray icon. |
 | **Languages** | English, Arabic and its dialects, French, German, Spanish, Italian, Portuguese and Dutch, with accents and diacritics kept. Auto-detect, or lock English or Arabic so Clean writing and Vibe engineer translate stray words into it. |
 | **Custom vocabulary** | Teach it names and terms it should never get wrong. |
 | **History** | Every take is saved locally and searchable. Pin the ones you want, export to `.txt`, `.srt` or `.docx`, and set how long recordings are kept. |

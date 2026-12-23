@@ -489,7 +489,9 @@ export default function SettingsPanel({ open, onClose, onSaved, onDataCleared }:
                   : settings.output_mode === "translate"
                     ? translatesAsEngineer(settings)
                       ? "mode_translate_engineer_desc"
-                      : "mode_translate_desc"
+                      : TARGET_CODE[settings.translate_target] === "en"
+                        ? "mode_translate_desc"
+                        : "mode_translate_other_desc"
                     : settings.output_mode === "polish"
                       ? "mode_polish_desc"
                       : "mode_prompt_desc"

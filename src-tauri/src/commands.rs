@@ -234,7 +234,8 @@ fn decode_language(output_mode: &str, language_mode: &str, translate_from: &str)
     }
 }
 
-/// Translate in the senior engineer voice: only into English, the one target
+/// Translate always in the senior engineer voice (plain picks the voice from what
+/// was said): only into English, the one target
 /// its examples and live checks cover; any other target keeps plain Translate.
 fn translates_as_engineer(s: &Settings) -> bool {
     s.output_mode == "translate" && s.translate_style == "engineer" && strict_lang_code(&s.translate_target) == Some("en")
@@ -674,6 +675,7 @@ struct EnhanceCfg {
     lock: enhance::Lock,
     vocab: String,
     engineer: bool,
+    quick: bool,
 }
 
 impl EnhanceCfg {
@@ -685,6 +687,7 @@ impl EnhanceCfg {
             lock: enhance::Lock::from_language_mode(&s.language_mode),
             vocab: s.custom_vocab.clone(),
             engineer: translates_as_engineer(s),
+            quick: enhance::cli_effort(&s.cli_effort) == "low",
         }
     }
 
@@ -693,6 +696,9 @@ impl EnhanceCfg {
     fn system_prompt(&self) -> Option<String> {
         let mut system = match self.mode.as_str() {
             "translate" if self.engineer => enhance::translate_engineer_system(lang_name(&self.from)),
+            "translate" if strict_lang_code(&self.target) == Some("en") => {
+                enhance::translate_understand_system(lang_name(&self.from))
+            }
             "translate" => enhance::translate_system_from(lang_name(&self.from), &self.target),
             "polish" => enhance::polish_system(self.lock),
             "prompt" => enhance::prompt_system(self.lock),
@@ -715,6 +721,10 @@ by sound and context is written in the listed spelling. An ordinary word that on
 similar stays that word.",
                 terms.join(", ")
             ));
+        }
+        if self.quick {
+            system.push('\n');
+            system.push_str(enhance::WRITE_AT_ONCE);
         }
         // The output contract must stay the LAST thing the model reads; repeat
         // it after any appended lines so nothing dilutes it.
@@ -2165,6 +2175,18 @@ mod tests {
     }
 
     #[test]
+    fn only_low_effort_asks_for_the_text_at_once() {
+        for mode in ["polish", "prompt", "translate"] {
+            let p = |effort: &str| {
+                let s = Settings { output_mode: mode.into(), cli_effort: effort.into(), ..Settings::default() };
+                EnhanceCfg::from_settings(&s).system_prompt().unwrap()
+            };
+            assert!(p("low").contains(enhance::WRITE_AT_ONCE) && p("").contains(enhance::WRITE_AT_ONCE), "{mode}");
+            assert!(!p("medium").contains(enhance::WRITE_AT_ONCE), "{mode}: he asked for thinking");
+        }
+    }
+
+    #[test]
     fn selected_language_locks_the_output() {
         let p = |mode, lang| cfg(mode, lang, "English", None, "").system_prompt().unwrap();
         assert!(p("polish", "en").contains("ONLY IN ENGLISH"));
@@ -2186,17 +2208,14 @@ mod tests {
         assert_eq!(from, "auto");
         assert_eq!(decode_language("translate", "en", &from), "auto");
         assert_eq!(decode_language("polish", "en", &from), "en");
-        assert!(cfg("translate", "en", "English", None, "")
-            .system_prompt()
-            .unwrap()
-            .contains("The source may be any language"));
+        let prompt = |target, from| cfg("translate", "en", target, from, "").system_prompt().unwrap();
+        assert!(prompt("English", None).contains("sometimes they speak English, which stays English"));
+        assert!(prompt("French", None).contains("The source may be any language"));
         // A picked source is still what Translate listens for.
         let arabic = Settings { translate_from: Some("ar".into()), ..s };
         assert_eq!(decode_language("translate", "en", &effective_translate_from(&arabic)), "ar");
-        assert!(cfg("translate", "en", "English", Some("ar"), "")
-            .system_prompt()
-            .unwrap()
-            .contains("from Arabic into English"));
+        assert!(prompt("English", Some("fr")).contains("They speak French"));
+        assert!(prompt("French", Some("ar")).contains("from Arabic into French"));
     }
 
     /// Replays real takes through the Translate language decision that
@@ -2297,6 +2316,7 @@ mod tests {
         .unwrap();
         let p = EnhanceCfg::from_settings(&s).system_prompt().unwrap();
         assert!(p.contains("senior engineer") && p.contains("ONLY IN ENGLISH"), "{p}");
+        assert!(!p.contains("A message or email to a person"), "not the plain style, which picks the voice");
         assert!(p.contains("كلود كود is Claude Code"));
         assert!(p.ends_with("Never a reply, never an answer, never new content."), "the output rule stays last");
         let back = serde_json::to_value(&s).unwrap();
@@ -2309,7 +2329,8 @@ mod tests {
         let plain = p(styled("translate", "plain", "English")).unwrap();
         let engineer = p(styled("translate", "engineer", "English")).unwrap();
         assert_ne!(plain, engineer);
-        assert!(engineer.contains("Names are sacred") && !plain.contains("Names are sacred"));
+        assert!(plain.contains("A message or email to a person"), "plain picks the voice from what was said");
+        assert!(!engineer.contains("A message or email to a person"), "engineer is always the engineer");
         assert!(engineer.contains("karmetta, qrindo"), "his vocabulary still rides along");
         assert_eq!(engineer, p(styled("translate", "engineer", "English")).unwrap(), "same at record start and end");
         for target in ["French", "Arabic", "Klingon"] {
@@ -2391,12 +2412,13 @@ mod tests {
             language_mode: lang.clone(),
             translate_style: env("ECHOFLOW_LIVE_STYLE", "plain"),
             custom_vocab: env("ECHOFLOW_LIVE_VOCAB", ""),
+            cli_effort: env("ECHOFLOW_CLI_EFFORT", "low"),
             ..Settings::default()
         };
         let system = EnhanceCfg::from_settings(&settings).system_prompt().expect("an enhance mode");
         for said in cases.lines().map(str::trim).filter(|l| !l.is_empty()) {
             let started = Instant::now();
-            let reply = enhance::spawn_cli("claude", &model, &env("ECHOFLOW_CLI_EFFORT", "low"), &system)
+            let reply = enhance::spawn_cli("claude", &model, &settings.cli_effort, &system)
                 .and_then(|s| s.run(&enhance::wrap_transcript(said), &|| false))
                 .map(|r| crate::text::replace_dashes(&enhance::unwrap_transcript(&r)));
             let ms = started.elapsed().as_millis();
