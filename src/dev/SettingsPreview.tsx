@@ -115,7 +115,7 @@ mockIPC(
       case "is_elevated":
         return false;
       case "plugin:app|version":
-        return "1.12.0";
+        return "1.13.0";
       default:
         return null;
     }
